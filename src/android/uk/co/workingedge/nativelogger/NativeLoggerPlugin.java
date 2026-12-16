@@ -8,8 +8,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.apache.cordova.CallbackContext;
 import org.apache.cordova.CordovaPlugin;
 import org.apache.cordova.PluginResult;
@@ -21,7 +24,14 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
     private static final String TAG = "NativeLogger";
     private static final long HEARTBEAT_INTERVAL_MS = 30_000L;
     private static final int MAX_RECENT_LINES = 4096;
+    /** Defensive payload ceiling, eight times the app's planned 32 KiB bridge batch size. */
+    private static final int MAX_APP_LOG_PAYLOAD_BYTES = 256 * 1024;
     private static final String[] NEVER_FORWARD_TAGS = {"NativeLogger", "chromium", "Console"};
+    /** Keeps app-log file mutations ordered independently of log capture and SQLite. */
+    private static final ExecutorService APP_LOG_EXECUTOR = Executors.newSingleThreadExecutor();
+    /** Serialises lazy access to the process-wide writer for the fixed app-log path. */
+    private static final Object APP_LOG_FILE_LOCK = new Object();
+    private static AppLogFile appLogFile;
 
     private final Object stateLock = new Object();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -75,6 +85,11 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
             return true;
         }
 
+        if ("appendAppLog".equals(action) || "pruneAppLog".equals(action) || "resetAppLog".equals(action)) {
+            APP_LOG_EXECUTOR.execute(() -> executeAppLogAction(action, args, callback));
+            return true;
+        }
+
         if ("start".equals(action)) {
             JSONObject startOptions = args.optJSONObject(0);
             cordova.getThreadPool().execute(() -> start(startOptions, callback));
@@ -83,6 +98,50 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
 
         cordova.getThreadPool().execute(() -> executeActiveAction(action, args, callback));
         return true;
+    }
+
+    /** Runs one bounded app-log operation on the dedicated serial writer. */
+    private void executeAppLogAction(String action, JSONArray args, CallbackContext callback) {
+        try {
+            AppLogFile activeFile = getAppLogFile();
+            if ("appendAppLog".equals(action)) {
+                String batchId = args.optString(0, "");
+                String contents = args.optString(1, "");
+                long maxBytes = args.optLong(2, -1L);
+                if (batchId.isEmpty() || maxBytes < 0 ||
+                    contents.getBytes(StandardCharsets.UTF_8).length > MAX_APP_LOG_PAYLOAD_BYTES) {
+                    sendError(callback, "INVALID_APP_LOG_BATCH", "App log batch ID, size limit or payload is invalid");
+                    return;
+                }
+                callback.success(new JSONObject(activeFile.append(batchId, contents, maxBytes).toMap()));
+            } else if ("pruneAppLog".equals(action)) {
+                long maxAgeMs = args.optLong(0, -1L);
+                if (maxAgeMs < 0) {
+                    sendError(callback, "INVALID_APP_LOG_AGE", "Maximum app log age must be non-negative");
+                    return;
+                }
+                activeFile.prune(maxAgeMs);
+                callback.success();
+            } else if ("resetAppLog".equals(action)) {
+                activeFile.reset();
+                callback.success();
+            } else {
+                sendError(callback, "INVALID_APP_LOG_ACTION", "Unknown app log action");
+            }
+        } catch (Exception exception) {
+            sendError(callback, "APP_LOG_OPERATION_FAILED", exception.getMessage());
+        }
+    }
+
+    /** Returns the process-wide writer for the existing Cordova app-log file. */
+    private AppLogFile getAppLogFile() throws IOException {
+        synchronized (APP_LOG_FILE_LOCK) {
+            if (appLogFile == null) {
+                // cordova.file.dataDirectory resolves to the app's files directory on Android.
+                appLogFile = new AppLogFile(cordova.getContext().getFilesDir());
+            }
+            return appLogFile;
+        }
     }
 
     private void start(JSONObject requestedOptions, CallbackContext callback) {
@@ -518,6 +577,7 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
     private static JSONObject capabilities() throws JSONException {
         return new JSONObject()
             .put("platform", "android")
+            .put("appLog", true)
             .put("liveCapture", "stream")
             .put("previousProcessLogs", true)
             .put("exitReasons", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? "system" : "inferred")

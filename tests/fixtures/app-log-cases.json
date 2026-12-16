@@ -1,0 +1,8 @@
+{
+  "utf8_boundary_input_hex": "6f6c640a636166c3a90a6e65770a",
+  "utf8_boundary_marker_hex": "c3a9",
+  "utf8_boundary_expected_hex": "6e65770a",
+  "crlf_boundary_input_hex": "6f6c640d0a636166c3a90d0a6e65770d0a",
+  "crlf_boundary_marker_hex": "c3a9",
+  "crlf_boundary_expected_hex": "6e65770d0a"
+}

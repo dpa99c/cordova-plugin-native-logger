@@ -49,7 +49,7 @@ test('start resolves capabilities and forwards persistent status and entry event
   assert.equal(action, 'start');
   assert.equal(args[0].minLevel, 'D');
 
-  const capabilities = { platform: 'android', liveCapture: 'stream' };
+  const capabilities = { platform: 'android', appLog: true, liveCapture: 'stream' };
   success({ type: 'status', status: 'started', capabilities: capabilities });
   assert.deepEqual(await start, capabilities);
 
@@ -135,6 +135,49 @@ test('reset and prune actions forward the native log maintenance requests', asyn
   calls[0].success();
   calls[1].success();
   await Promise.all([reset, prune]);
+});
+
+test('app-log actions preserve batch identifiers, caps and native results', async function () {
+  const calls = [];
+  const api = loadModule(function (success, failure, service, action, args) {
+    calls.push({ success: success, failure: failure, service: service, action: action, args: args });
+  });
+
+  const append = api.appendAppLog('session-1:batch-1', 'new line\n', 1024);
+  const prune = api.pruneAppLog(172800000);
+  const reset = api.resetAppLog();
+
+  assert.equal(calls[0].service, 'NativeLogger');
+  assert.equal(calls[0].action, 'appendAppLog');
+  assert.deepEqual(Array.from(calls[0].args), ['session-1:batch-1', 'new line\n', 1024]);
+  assert.equal(calls[1].action, 'pruneAppLog');
+  assert.deepEqual(Array.from(calls[1].args), [172800000]);
+  assert.equal(calls[2].action, 'resetAppLog');
+  assert.deepEqual(Array.from(calls[2].args), []);
+
+  const appendResult = { bytesWritten: 9, rotated: false };
+  calls[0].success(appendResult);
+  calls[1].success();
+  calls[2].success();
+  assert.deepEqual(await append, appendResult);
+  assert.equal(await prune, undefined);
+  await reset;
+});
+
+test('app-log bridge errors preserve native error codes', async function () {
+  let fail;
+  const api = loadModule(function (_success, onError, _service, action) {
+    assert.equal(action, 'appendAppLog');
+    fail = onError;
+  });
+
+  const append = api.appendAppLog('session-1:batch-2', 'record\n', 1024);
+  fail({ code: 'APP_LOG_OPERATION_FAILED', message: 'Disk is full' });
+  await assert.rejects(append, function (error) {
+    assert.equal(error.code, 'APP_LOG_OPERATION_FAILED');
+    assert.equal(error.message, 'Disk is full');
+    return true;
+  });
 });
 
 test('shared fixtures use the same timestamped line shape', function () {

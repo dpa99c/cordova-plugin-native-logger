@@ -100,6 +100,21 @@ var NativeLogger = {
     return invoke('pruneLogFile', [maxAgeMs]);
   },
 
+  /** Appends an ordered app-log batch and enforces the supplied byte cap natively. */
+  appendAppLog: function (batchId, contents, maxBytes) {
+    return invoke('appendAppLog', [batchId, contents, maxBytes]);
+  },
+
+  /** Removes expired app-log messages on the native app-log queue. */
+  pruneAppLog: function (maxAgeMs) {
+    return invoke('pruneAppLog', [maxAgeMs]);
+  },
+
+  /** Clears the app log on the native app-log queue. */
+  resetAppLog: function () {
+    return invoke('resetAppLog');
+  },
+
   /** Returns process-exit records newer than the supplied Unix timestamp. */
   getExitReasons: function (sinceMs) {
     return invoke('getExitReasons', [sinceMs || 0]);

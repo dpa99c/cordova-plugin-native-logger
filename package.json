@@ -20,7 +20,8 @@
     "oslog"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "test:app-log-native": "sh tests/run-app-log-tests.sh"
   },
   "cordova": {
     "id": "cordova-plugin-native-logger",

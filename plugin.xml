@@ -24,6 +24,8 @@
             target-dir="src/uk/co/workingedge/nativelogger" />
         <source-file src="src/android/uk/co/workingedge/nativelogger/LogFile.java"
             target-dir="src/uk/co/workingedge/nativelogger" />
+        <source-file src="src/android/uk/co/workingedge/nativelogger/AppLogFile.java"
+            target-dir="src/uk/co/workingedge/nativelogger" />
         <source-file src="src/android/uk/co/workingedge/nativelogger/SessionTracker.java"
             target-dir="src/uk/co/workingedge/nativelogger" />
         <source-file src="src/android/uk/co/workingedge/nativelogger/NativeLogcatReader.java"
@@ -41,6 +43,7 @@
         <source-file src="src/ios/NativeLoggerPlugin.swift" />
         <source-file src="src/ios/LogLine.swift" />
         <source-file src="src/ios/LogFile.swift" />
+        <source-file src="src/ios/AppLogFile.swift" />
         <source-file src="src/ios/SessionTracker.swift" />
         <source-file src="src/ios/DeviceDiagnostics.swift" />
         <source-file src="src/ios/StdioCapture.swift" />

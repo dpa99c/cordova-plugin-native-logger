@@ -6,6 +6,8 @@ import UIKit
 
 @objc(NativeLoggerPlugin)
 class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
+    /** Defensive payload ceiling, eight times the app's planned 32 KiB bridge batch size. */
+    private static let maxAppLogPayloadBytes = 256 * 1024
     private static let neverForwardTags: Set<String> = ["NativeLogger", "chromium", "Console"]
     private static var activeInstance: NativeLoggerPlugin?
     private static var previousExceptionHandler: (@convention(c) (NSException) -> Void)?
@@ -14,6 +16,8 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
         activeInstance?.flushBeforeUncaughtException()
         previousExceptionHandler?(exception)
     }
+    private static let appLogQueue = DispatchQueue(label: "uk.co.workingedge.nativelogger.applog")
+    private static var appLogFile: AppLogFile?
 
     private let queue = DispatchQueue(label: "uk.co.workingedge.nativelogger")
     private let queueKey = DispatchSpecificKey<Bool>()
@@ -173,6 +177,58 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
     @objc(getCapabilities:)
     func getCapabilities(_ command: CDVInvokedUrlCommand) {
         send(CDVPluginResult(status: .ok, messageAs: Self.capabilities()), callbackId: command.callbackId)
+    }
+
+    /** Appends one bounded app-log batch on the app-log queue. */
+    @objc(appendAppLog:)
+    func appendAppLog(_ command: CDVInvokedUrlCommand) {
+        let batchId = command.argument(at: 0) as? String ?? ""
+        let contents = command.argument(at: 1) as? String ?? ""
+        let maxBytes = command.argument(at: 2) as? Int ?? -1
+        Self.appLogQueue.async {
+            guard !batchId.isEmpty, maxBytes >= 0, contents.utf8.count <= Self.maxAppLogPayloadBytes else {
+                self.sendError(command.callbackId, code: "INVALID_APP_LOG_BATCH", message: "App log batch ID, size limit or payload is invalid")
+                return
+            }
+            do {
+                let appLog = try Self.getAppLogFile()
+                let result = try appLog.append(batchId: batchId, contents: contents, maxBytes: maxBytes)
+                self.send(CDVPluginResult(status: .ok, messageAs: result.dictionary), callbackId: command.callbackId)
+            } catch {
+                self.sendError(command.callbackId, code: "APP_LOG_OPERATION_FAILED", message: error.localizedDescription)
+            }
+        }
+    }
+
+    /** Prunes expired app-log messages on the app-log queue. */
+    @objc(pruneAppLog:)
+    func pruneAppLog(_ command: CDVInvokedUrlCommand) {
+        let maxAgeMs = command.argument(at: 0) as? Double ?? -1
+        Self.appLogQueue.async {
+            guard maxAgeMs.isFinite, maxAgeMs >= 0 else {
+                self.sendError(command.callbackId, code: "INVALID_APP_LOG_AGE", message: "Maximum app log age must be non-negative")
+                return
+            }
+            do {
+                try Self.getAppLogFile().prune(maxAgeMs: maxAgeMs)
+                self.sendSuccess(command.callbackId)
+            } catch {
+                self.sendError(command.callbackId, code: "APP_LOG_OPERATION_FAILED", message: error.localizedDescription)
+            }
+        }
+    }
+
+    /** Clears the app log after any earlier operation on the app-log queue. */
+    @objc(resetAppLog:)
+    func resetAppLog(_ command: CDVInvokedUrlCommand) {
+        Self.appLogQueue.async {
+            do {
+                try Self.getAppLogFile().reset()
+                self.sendSuccess(command.callbackId)
+            } catch {
+                self.sendError(command.callbackId, code: "APP_LOG_OPERATION_FAILED", message: error.localizedDescription)
+            }
+        }
     }
 
     private func startCapture(_ requestedOptions: [String: Any], callbackId: String) {
@@ -685,12 +741,30 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
     private static func capabilities() -> [String: Any] {
         [
             "platform": "ios",
+            "appLog": true,
             "liveCapture": "poll",
             "previousProcessLogs": false,
             "exitReasons": "inferred",
             "crashReports": "metrickit",
             "stdio": ProcessInfo.processInfo.environment["OS_ACTIVITY_DT_MODE"] == nil,
         ]
+    }
+
+    /** Returns the process-wide writer for the existing Documents app-log file. */
+    private static func getAppLogFile() throws -> AppLogFile {
+        if let appLogFile {
+            return appLogFile
+        }
+        guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw NSError(
+                domain: "NativeLoggerAppLog",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to locate the app documents directory"]
+            )
+        }
+        let file = try AppLogFile(directoryURL: documentsURL)
+        appLogFile = file
+        return file
     }
 
     private func flushBeforeUncaughtException() {

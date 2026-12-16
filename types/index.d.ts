@@ -22,6 +22,8 @@ export interface NativeLoggerOptions {
 
 export interface NativeLoggerCapabilities {
   platform: 'android' | 'ios';
+  /** True when native app-log append, pruning and reset operations are available. */
+  appLog: boolean;
   liveCapture: 'stream' | 'poll';
   previousProcessLogs: boolean;
   exitReasons: 'system' | 'inferred';
@@ -71,6 +73,22 @@ export interface NativeLoggerPlugin {
   flush(): Promise<void>;
   resetLogFile(): Promise<void>;
   pruneLogFile(maxAgeMs: number): Promise<void>;
+  /**
+   * Appends one ordered batch to the existing app log and applies its byte cap.
+   * The payload is limited to 256 KiB; the promise resolves after durable completion.
+   * Batch IDs deduplicate retries within the current process while retained in the
+   * bounded acknowledgement cache. The result contains metadata, never file contents.
+   */
+  appendAppLog(batchId: string, contents: string, maxBytes: number): Promise<{
+    /** UTF-8 bytes from the batch retained after applying the file cap. */
+    bytesWritten: number;
+    /** True when the file was replaced to enforce the cap. */
+    rotated: boolean;
+  }>;
+  /** Removes expired app-log messages and resolves after the replacement is complete. */
+  pruneAppLog(maxAgeMs: number): Promise<void>;
+  /** Clears the existing app log in order after earlier app-log operations. */
+  resetAppLog(): Promise<void>;
   getExitReasons(sinceMs?: number): Promise<NativeExitReason[]>;
   getDiagnostics(): Promise<Record<string, unknown>>;
   exportLog(): Promise<string>;

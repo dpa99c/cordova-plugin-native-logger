@@ -43,12 +43,23 @@ Methods:
 | `flush()` | Persists pending entries |
 | `resetLogFile()` | Clears the current and rotated native text logs |
 | `pruneLogFile(maxAgeMs)` | Removes native log entries older than the supplied age in milliseconds |
+| `appendAppLog(batchId, contents, maxBytes)` | Appends one app-log batch and applies the configured byte cap |
+| `pruneAppLog(maxAgeMs)` | Removes expired messages from the app log |
+| `resetAppLog()` | Clears the app log |
 | `getExitReasons(sinceMs)` | Exit records, oldest first |
 | `getDiagnostics()` | Device-state snapshot with explicit unavailable fields |
 | `exportLog()` | File URL of a private combined export |
 | `getCapabilities()` | Platform capture capabilities |
 
 `start()` rejects with code `ALREADY_STARTED` if capture is already running. Operations that require active capture reject with `NOT_STARTED`. Events have `type: 'entry'` or `type: 'status'`; log entries use levels `V`, `D`, `I`, `W`, `E` or `F`.
+
+### App-log file operations
+
+The app-log methods are available independently of `start()` and are advertised by the `appLog` field returned from `getCapabilities()` and `start()`. They operate only on the existing app-log file: Android uses the app's private files directory and iOS uses Documents. They do not read or write `native.log`.
+
+Append, prune and reset requests share one process-wide serial queue, separate from native capture and SQLite. A successful promise resolves after the file operation completes. `appendAppLog` accepts a non-empty batch ID, a non-negative byte cap and at most 256 KiB of UTF-8 input. It returns `{ bytesWritten, rotated }`; pruning and reset resolve with no payload. A zero cap clears the file. On overflow, the writer stages a same-directory replacement containing a recent suffix and targets 75 percent of the configured cap, leaving headroom for following appends. UTF-8 characters are kept intact when a byte cut falls inside a character.
+
+Batch IDs make retries idempotent while the current process retains the most recent 1,024 acknowledgements. Reset clears this cache. The cache is in memory and does not survive process termination, so callers must treat an interrupted operation without an acknowledgement as ambiguous. Failed staged replacements leave the last committed file in place. File-operation errors reject the promise with a native error code.
 
 The top-level `includeTags`, `excludeTags`, and `includeAllMinLevel` options filter entries written to the native files. `excludeTags` always takes precedence; entries at or above `includeAllMinLevel` are otherwise included even when their tag is not in `includeTags`. The threshold defaults to `F`, and an absent or empty `includeTags` list allows all tags. Non-string tag entries are ignored. Patterns containing `*` match the whole tag as a glob; patterns without `*` match the exact tag or a tag followed by `/` or `:`.
 
