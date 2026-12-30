@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.apache.cordova.CallbackContext;
@@ -35,20 +36,22 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
 
     private final Object stateLock = new Object();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** Serialises capture start, stop, WebView reset and teardown transitions. */
+    private final ExecutorService captureLifecycleExecutor = Executors.newSingleThreadExecutor();
     private final Runnable heartbeat = new Runnable() {
         @Override
         public void run() {
-            SessionTracker activeSession = session;
-            if (activeSession != null) {
-                try {
-                    activeSession.heartbeat("active".equals(appState));
-                } catch (IOException | JSONException exception) {
-                    Log.e(TAG, "Failed to persist session heartbeat", exception);
+            captureLifecycleExecutor.execute(() -> {
+                SessionTracker activeSession = session;
+                if (activeSession != null) {
+                    try {
+                        activeSession.heartbeat("active".equals(appState));
+                    } catch (IOException | JSONException exception) {
+                        Log.e(TAG, "Failed to persist session heartbeat", exception);
+                    }
                 }
-            }
-            if (running) {
-                mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
-            }
+                if (running) mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+            });
         }
     };
 
@@ -92,11 +95,11 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
 
         if ("start".equals(action)) {
             JSONObject startOptions = args.optJSONObject(0);
-            cordova.getThreadPool().execute(() -> start(startOptions, callback));
+            captureLifecycleExecutor.execute(() -> start(startOptions, callback));
             return true;
         }
 
-        cordova.getThreadPool().execute(() -> executeActiveAction(action, args, callback));
+        captureLifecycleExecutor.execute(() -> executeActiveAction(action, args, callback));
         return true;
     }
 
@@ -643,21 +646,23 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
 
     private void setAppState(String state) {
         appState = state;
-        SessionTracker activeSession = session;
-        if (activeSession != null) {
-            try {
-                activeSession.heartbeat("active".equals(state));
-            } catch (IOException | JSONException exception) {
-                Log.e(TAG, "Failed to persist app lifecycle state", exception);
+        captureLifecycleExecutor.execute(() -> {
+            SessionTracker activeSession = session;
+            if (activeSession != null) {
+                try {
+                    activeSession.heartbeat("active".equals(state));
+                } catch (IOException | JSONException exception) {
+                    Log.e(TAG, "Failed to persist app lifecycle state", exception);
+                }
             }
-        }
-        if ("background".equals(state) && logFile != null) {
-            try {
-                logFile.flush();
-            } catch (IOException exception) {
-                Log.e(TAG, "Failed to flush native log on pause", exception);
+            if ("background".equals(state) && logFile != null) {
+                try {
+                    logFile.flush();
+                } catch (IOException exception) {
+                    Log.e(TAG, "Failed to flush native log on pause", exception);
+                }
             }
-        }
+        });
     }
 
     @Override
@@ -672,45 +677,84 @@ public class NativeLoggerPlugin extends CordovaPlugin implements NativeLogcatRea
         super.onResume(multitasking);
     }
 
+    /** Closes the outgoing document's capture before a replacement can start its own session. */
+    @Override
+    public void onReset() {
+        captureLifecycleExecutor.execute(this::stopAndClose);
+        super.onReset();
+    }
+
+    /** Waits for the serial capture queue before releasing resources during native teardown. */
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(heartbeat);
-        stopAndClose(false);
-        if (session != null) {
-            try {
-                session.markCleanExit();
-            } catch (IOException | JSONException exception) {
-                Log.e(TAG, "Failed to mark native logger session clean", exception);
-            }
+        try {
+            captureLifecycleExecutor.submit(this::stopAndClose).get();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            Log.e(TAG, "Interrupted while stopping native logger during teardown", exception);
+        } catch (ExecutionException exception) {
+            Log.e(TAG, "Failed to stop native logger during teardown", exception.getCause());
+        } finally {
+            captureLifecycleExecutor.shutdown();
         }
         super.onDestroy();
     }
 
-    private void stopAndClose(boolean closeSession) {
-        running = false;
-        pendingSessionMarker = null;
-        NativeLogcatReader activeReader = reader;
-        reader = null;
+    /** Detaches callbacks and closes capture resources while preserving the shared app log. */
+    private void stopAndClose() {
+        NativeLogcatReader activeReader;
+        LogFile activeLog;
+        SessionTracker activeSession;
+        synchronized (stateLock) {
+            running = false;
+            starting = false;
+            pendingSessionMarker = null;
+            eventCallback = null;
+            activeReader = reader;
+            reader = null;
+            activeLog = logFile;
+            activeSession = session;
+        }
+        mainHandler.removeCallbacks(heartbeat);
         if (activeReader != null) {
             activeReader.stopAndJoin();
         }
-        if (logFile != null) {
-            try {
-                logFile.flush();
-                logFile.close();
-            } catch (IOException exception) {
-                Log.e(TAG, "Failed to close native log", exception);
-            }
+
+        synchronized (stateLock) {
             logFile = null;
+            session = null;
+            options = null;
+            fileIncludeAllMinLevel = "F";
+            fileMaxMessageLength = 0;
+            fileIncludeTags = null;
+            fileExcludeTags = null;
+            persistedResumeTimestamp = null;
+            latestResumeTimestamp = null;
+            recentLines.clear();
         }
-        if (closeSession && session != null) {
+
+        IOException stopFailure = null;
+        if (activeLog != null) {
             try {
-                session.markCleanExit();
-            } catch (IOException | JSONException exception) {
-                Log.e(TAG, "Failed to mark native logger session clean", exception);
+                activeLog.flush();
+            } catch (IOException exception) {
+                stopFailure = exception;
+            }
+            try {
+                activeLog.close();
+            } catch (IOException exception) {
+                if (stopFailure == null) stopFailure = exception;
             }
         }
-        closeEventCallback();
+        if (activeSession != null) {
+            try {
+                activeSession.markCleanExit();
+            } catch (IOException | JSONException exception) {
+                if (stopFailure == null) stopFailure = new IOException(exception);
+            }
+        }
+        if (stopFailure != null) Log.e(TAG, "Failed to stop native logger cleanly", stopFailure);
     }
 
     private void installUncaughtExceptionHandler() {

@@ -179,6 +179,25 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
         send(CDVPluginResult(status: .ok, messageAs: Self.capabilities()), callbackId: command.callbackId)
     }
 
+    /** Ends the outgoing document's capture before the replacement document starts a new one. */
+    override func onReset() {
+        queue.async {
+            self.stopCaptureForWebViewReset()
+        }
+        super.onReset()
+    }
+
+    /** Completes native teardown on the capture queue so file and session state cannot race. */
+    override func dispose() {
+        let cleanup = { self.stopCaptureForWebViewReset() }
+        if DispatchQueue.getSpecific(key: queueKey) == true {
+            cleanup()
+        } else {
+            queue.sync(execute: cleanup)
+        }
+        super.dispose()
+    }
+
     /** Appends one bounded app-log batch on the app-log queue. */
     @objc(appendAppLog:)
     func appendAppLog(_ command: CDVInvokedUrlCommand) {
@@ -336,7 +355,25 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
         }
     }
 
-    private func stopCapture() throws {
+    /** Stops capture without notifying a document that Cordova has replaced. */
+    private func stopCaptureForWebViewReset() {
+        callbackId = nil
+        guard logFile != nil || session != nil || store != nil || timer != nil ||
+              !lifecycleObservers.isEmpty || stdioCapture != nil else {
+            return
+        }
+        if logFile != nil {
+            poll()
+        }
+        do {
+            try stopCapture(sendStoppedEvent: false)
+        } catch {
+            NSLog("NativeLogger failed to close capture after WebView reset: %@", error.localizedDescription)
+        }
+    }
+
+    /** Releases the active capture and optionally finishes its document event stream. */
+    private func stopCapture(sendStoppedEvent: Bool = true) throws {
         timer?.setEventHandler {}
         timer?.cancel()
         timer = nil
@@ -364,7 +401,11 @@ class NativeLoggerPlugin: CDVPlugin, MXMetricManagerSubscriber {
                 stopFailure = error
             }
         }
-        sendStatus("stopped", capabilities: nil, ignoredOptions: [], keepCallback: false)
+        if sendStoppedEvent {
+            sendStatus("stopped", capabilities: nil, ignoredOptions: [], keepCallback: false)
+        } else {
+            callbackId = nil
+        }
         logFile = nil
         session = nil
         store = nil

@@ -29,6 +29,75 @@ function loadModule(exec) {
   return module.exports;
 }
 
+/** Models one native logger process across multiple JavaScript WebView documents. */
+function createFakeNativeCaptureProcess(options) {
+  const processHistory = [];
+  let queue = Promise.resolve();
+  let activeCapture = null;
+  let activeWriters = 0;
+  let maximumActiveWriters = 0;
+  let holdNextStart = !!(options && options.holdStart);
+  let releaseStart;
+  const startGate = new Promise(function (resolve) {
+    releaseStart = resolve;
+  });
+
+  /** Applies native lifecycle requests in arrival order, even when one rejects. */
+  function schedule(operation) {
+    const result = queue.then(operation);
+    queue = result.catch(function () {});
+    return result;
+  }
+
+  return {
+    exec: function (success, failure, _service, action, args) {
+      assert.equal(action, 'start');
+      schedule(async function () {
+        if (activeCapture) {
+          failure({ code: 'ALREADY_STARTED', message: 'Native logger is already started' });
+          return;
+        }
+        if (holdNextStart) {
+          holdNextStart = false;
+          await startGate;
+        }
+        const writer = { id: processHistory.length + 1, closed: false };
+        activeCapture = { success: success, document: args[0].document, writer: writer };
+        activeWriters += 1;
+        maximumActiveWriters = Math.max(maximumActiveWriters, activeWriters);
+        processHistory.push(writer.id);
+        success({ type: 'status', status: 'started', capabilities: { platform: 'android' } });
+      }).catch(failure);
+    },
+    reset: function (failClose) {
+      return schedule(function () {
+        const outgoing = activeCapture;
+        if (!outgoing) return;
+        try {
+          if (failClose) throw new Error('fake writer close failed');
+        } finally {
+          outgoing.writer.closed = true;
+          outgoing.success = null;
+          activeCapture = null;
+          activeWriters -= 1;
+        }
+      });
+    },
+    releaseStart: releaseStart,
+    emit: function (event) {
+      if (activeCapture && activeCapture.success) activeCapture.success(event);
+    },
+    snapshot: function () {
+      return {
+        activeCapture: activeCapture,
+        activeWriters: activeWriters,
+        maximumActiveWriters: maximumActiveWriters,
+        processHistory: processHistory.slice()
+      };
+    }
+  };
+}
+
 test('start resolves capabilities and forwards persistent status and entry events', async function () {
   let success;
   let service;
@@ -59,6 +128,83 @@ test('start resolves capabilities and forwards persistent status and entry event
     { type: 'status', status: 'started', capabilities: capabilities },
     entry,
   ]);
+});
+
+test('a new WebView context starts after reset and owns the only live event callback', async function () {
+  const process = createFakeNativeCaptureProcess();
+  const receivedByDocument = { first: [], second: [] };
+  const firstApi = loadModule(process.exec);
+
+  await firstApi.start({ document: 'first' }, function (event) {
+    receivedByDocument.first.push(event);
+  });
+  await assert.rejects(firstApi.start({ document: 'duplicate' }), function (error) {
+    assert.equal(error.code, 'ALREADY_STARTED');
+    return true;
+  });
+
+  await process.reset();
+  process.emit({ type: 'entry', tag: 'NativeLogger', level: 'I', message: 'after reset' });
+  assert.equal(receivedByDocument.first.length, 1);
+
+  const secondApi = loadModule(process.exec);
+  await secondApi.start({ document: 'second' }, function (event) {
+    receivedByDocument.second.push(event);
+  });
+  await assert.rejects(secondApi.start({ document: 'duplicate' }), function (error) {
+    assert.equal(error.code, 'ALREADY_STARTED');
+    return true;
+  });
+  process.emit({ type: 'entry', tag: 'NativeLogger', level: 'I', message: 'new document' });
+
+  const snapshot = process.snapshot();
+  assert.equal(snapshot.activeCapture.document, 'second');
+  assert.equal(snapshot.activeWriters, 1);
+  assert.equal(snapshot.maximumActiveWriters, 1);
+  assert.deepEqual(snapshot.processHistory, [1, 2]);
+  assert.equal(receivedByDocument.first.length, 1);
+  assert.equal(receivedByDocument.second.length, 2);
+});
+
+test('idle reset, reset queued during start, and failed teardown leave capture state clear', async function () {
+  const idleProcess = createFakeNativeCaptureProcess();
+  await idleProcess.reset();
+  assert.equal(idleProcess.snapshot().activeWriters, 0);
+
+  const process = createFakeNativeCaptureProcess({ holdStart: true });
+  const firstApi = loadModule(process.exec);
+  const pendingStart = firstApi.start({ document: 'starting-document' });
+  const queuedReset = process.reset();
+  process.releaseStart();
+  await pendingStart;
+  await queuedReset;
+  assert.equal(process.snapshot().activeWriters, 0);
+  assert.equal(process.snapshot().activeCapture, null);
+
+  const secondApi = loadModule(process.exec);
+  await secondApi.start({ document: 'after-reset' });
+  await assert.rejects(process.reset(true), /fake writer close failed/);
+  assert.equal(process.snapshot().activeWriters, 0);
+  assert.equal(process.snapshot().activeCapture, null);
+  const thirdApi = loadModule(process.exec);
+  await thirdApi.start({ document: 'after-close-failure' });
+  assert.equal(process.snapshot().activeWriters, 1);
+});
+
+test('Android and iOS reset hooks retire document callbacks and close their capture resources', function () {
+  const androidSource = fs.readFileSync(
+    path.join(pluginRoot, 'src/android/uk/co/workingedge/nativelogger/NativeLoggerPlugin.java'),
+    'utf8'
+  );
+  const iosSource = fs.readFileSync(path.join(pluginRoot, 'src/ios/NativeLoggerPlugin.swift'), 'utf8');
+
+  assert.match(androidSource, /public void onReset\(\)\s*\{\s*captureLifecycleExecutor\.execute\(this::stopAndClose\);/);
+  assert.match(androidSource, /private void stopAndClose\(\)[\s\S]*?eventCallback = null;[\s\S]*?activeLog\.flush\(\);[\s\S]*?activeLog\.close\(\);[\s\S]*?activeSession\.markCleanExit\(\);/);
+  const resetBody = androidSource.slice(androidSource.indexOf('private void stopAndClose()'));
+  assert.ok(resetBody.indexOf('activeReader.stopAndJoin();') < resetBody.indexOf('options = null;'));
+  assert.match(iosSource, /override func onReset\(\)\s*\{\s*queue\.async\s*\{\s*self\.stopCaptureForWebViewReset\(\)/);
+  assert.match(iosSource, /private func stopCaptureForWebViewReset\(\)[\s\S]*?callbackId = nil[\s\S]*?try stopCapture\(sendStoppedEvent: false\)/);
+  assert.match(iosSource, /private func stopCapture\(sendStoppedEvent: Bool = true\)[\s\S]*?try logFile\?\.synchronize\(\)[\s\S]*?try logFile\?\.close\(\)/);
 });
 
 test('start rejects coded native errors and can be retried', async function () {
